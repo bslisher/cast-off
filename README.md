@@ -4,43 +4,55 @@ A free menu bar app for Mac drives that won't let go.
 
 **Website:** https://bslisher.github.io/cast-off/
 
-Sometimes macOS refuses to eject an external drive even though you've closed everything. The usual culprit is a background service, such as the Spotlight index inside a Photos library, that keeps files open on the drive. Your options are normally to wait, log out, or force eject.
+Sometimes macOS refuses to eject an external drive even though you've closed everything. Background indexing and thumbnail services, open apps, mounted disk images, Finder windows, Time Machine backups, or a terminal sitting inside the volume can all keep a drive busy.
 
-Cast Off unties your drive from those services. It finds out what's holding the drive and, if it's only macOS indexing services, asks them to quit and ejects the drive. It never force-ejects.
+Cast Off diagnoses what is holding your drive and helps you end those jobs **nicely** — without ever force-ejecting or sending `SIGKILL`.
 
-> **Early release.** Cast Off 0.1.0 has been tested on one Apple Silicon Mac, mostly against disk images. Expect rough edges, and keep backups of anything important.
+## Safety guarantees
+
+- **Never force-ejects and never sends `SIGKILL` or `forceTerminate()` to user apps or system processes.** (Cast Off only escalates termination against its own timed-out helper subprocesses such as `lsof` or `tmutil`.)
+- **Authoritative "Safe to unplug"**: Cast Off only reports a drive as safe to unplug when macOS Disk Arbitration confirms both whole-disk unmount and physical eject succeeded on the verified `DADisk` handle for the originally selected medium. If unmount succeeds but physical eject fails, the menu offers **Retry Physical Eject** for that verified attachment instead of claiming success.
+- **Attachment-bound identity (fail-closed)**: Drives and nested disk images require per-attachment/per-medium anchors (media UUID, volume UUIDs, or Disk Arbitration appearance time — never a bare `diskN` or reusable port path alone). Every target volume, container, and physical disk is re-verified immediately before Disk Arbitration submission. (Note: Apple's `diskarbitrationd` IPC resolves disk IDs upon daemon receipt, so a narrow residual kernel-IPC window remains.)
+- **Instance-bound process approvals**: Interactive approvals bind to each process's verified `ProcessInstanceID` (PID + kernel start time + executable path, plus bundle ID for apps). Before any `SIGTERM`, Cast Off re-probes open handles and access modes across every volume on the drive, arms `kqueue` (`EVFILT_PROC`/`NOTE_EXIT`), re-verifies identity, and runs a zero-timeout `kevent` check immediately prior to signaling. (Note: macOS has no public `pidfd_send_signal`; this minimizes the POSIX PID window to microseconds.)
+- **No root execution**: Cast Off refuses to run as root (`geteuid() == 0`) so it cannot accidentally signal system daemons.
+- **Multi-store protection**: Multi-disk APFS/RAID containers are detected via IOKit across all participating stores and rejected rather than partially ejected.
 
 ## What happens when you click Eject
 
-1. Cast Off tries a normal eject.
-2. If the drive is busy, it checks which processes have files open on it.
-3. If they're all services on the stop list below, it sends them a normal quit signal (`SIGTERM`) and ejects right away, retrying a few times in case macOS relaunches them.
-4. If anything else is using the drive, nothing is stopped. Cast Off tells you what's holding it and offers **Eject When Free**, which keeps checking and ejects the drive once it can.
+1. Cast Off tries a normal two-phase whole-disk unmount and eject via Disk Arbitration.
+2. If macOS rejects unmount because the drive is **busy** (never on I/O or permission errors), Cast Off gathers read-only evidence from:
+   - NUL-delimited `lsof` open-file, `cwd`, `mmap`, and read/write handle records for your user's processes,
+   - `libproc`, `sysctl`, `Security.framework` (`anchor apple`), and `NSRunningApplication`,
+   - `hdiutil info -plist` (nested disk images mounted from files on the drive), and
+   - `tmutil` (active Time Machine backup status and configured destinations).
+   *(Note: Non-root `lsof` cannot see processes owned by `root` or system users like `_mds_stores`. When macOS reports busy with zero user-visible holders, Cast Off explains that a macOS system service such as Spotlight indexing or a kernel handle may be holding the drive and offers **Eject When Free** plus a **Spotlight Settings…** shortcut.)*
+3. If **only** strictly verified, affirmatively non-writing, Apple-signed stateless indexers/thumbnailers hold the drive, Cast Off re-probes open handles across every mounted volume on the drive, re-verifies drive attachment and each process's PID start time, executable path, and code signature, arms a `kqueue` exit watch, sends a single graceful `SIGTERM`, waits for exit, and runs a short bounded normal eject retry (up to 3 settle attempts, never re-signaling relaunched workers).
+4. If anything else is holding the drive, nothing is stopped automatically. Cast Off opens a clear dialog showing every holder, whether it has files open for writing, and safe cooperative options you can approve:
+   - **Open apps**: Graceful standard Quit (`NSRunningApplication.terminate()`, the same as `⌘Q`). Unsaved-document Save prompts appear normally and can be cancelled without losing data.
+   - **Nested disk images**: Normal non-force eject of the verified mounted `.dmg`/`.sparsebundle` first, then the outer drive.
+   - **Time Machine**: Optional user-confirmed stop via `tmutil stopbackup` (unchecked by default; explicitly discloses that macOS's `tmutil stopbackup` is global and cancels whichever backup session is currently active, after Cast Off confirms this drive is the active destination).
+   - **Finder windows**: Close Finder windows pointing at the drive via AppleScript (never kills or restarts Finder, and refused if a fresh scan is incomplete, a Finder copy is active, or Finder holds write/unverified handles).
+   - **Apple analysis/preview services** (`photoanalysisd`, `mediaanalysisd`, `QuickLookUIService`): Optional user-confirmed graceful `SIGTERM` (unchecked by default).
+   - **User CLI jobs**: Optional user-confirmed graceful `SIGTERM` (unchecked by default; writing processes are flagged with a warning).
+   - **Eject When Free**: Pure passive wait with backoff. Never signals processes while waiting, periodically attempts a normal non-force OS eject (handling non-blocking `O_EVTONLY` watchers), and stops immediately on disconnect, replacement, or permanent non-busy errors.
 
-The menu also has **Start at Login** and **Recent Activity**, which records what was ejected and which services were asked to quit.
+## Verified automatic stop list
 
-A disk with several volumes appears as one item, because ejecting it ejects all of them.
+Cast Off only auto-stops a process when **all** of these hold: owned by the current non-root user, signed by Apple (`anchor apple`), read-only handles only on the drive, verified PID instance start time, and exact executable path under `/System/Library/`:
 
-## What it stops
+- `mdworker`, `mdworker_shared`, `corespotlightd`, `managedcorespotlightd`
+- `QuickLookSatellite`, `com.apple.quicklook.ThumbnailsAgent`, `quicklookd`
+- `iconservicesagent`
 
-Only processes running as you, with one of these exact names:
+Processes with spoofed names (or Simulator runtime copies under `/private/var/run/com.apple.security.cryptexd/`) are rejected.
 
-- `managedcorespotlightd`
-- `corespotlightd`
-- `mdworker`
-- `mdworker_shared`
-- `photoanalysisd`
-- `mediaanalysisd`
+## What Cast Off always leaves alone
 
-macOS relaunches these when it needs them. Stopping `photoanalysisd` or `mediaanalysisd` interrupts Photos' analysis work, which will pick up again later. To change the list, edit `StopList` in [`Sources/Disks.swift`](Sources/Disks.swift) and rebuild.
-
-## What it leaves alone
-
-- Apps you've opened
-- `photolibraryd`, which can be working on behalf of Photos
-- Processes owned by root, such as `mds_stores` and `backupd`
-
-If one of these is holding the drive, Cast Off can only wait for it. Some of them may hold on for a long time, particularly while Photos is working through a large library. Cancel **Eject When Free** from the menu whenever you like.
+- **Shells** (`zsh`, `bash`, `sh`, `fish`, etc.) with their current directory on the drive — Cast Off shows the exact folder and tells you to `cd ~` in that terminal.
+- **Active Finder copies** (`DesktopServicesHelper`).
+- **Photos & iCloud sync services** (`photolibraryd`, `cloudphotod`) and other Apple system services/extensions (`WallpaperImageExtension`, `Siri AI`, `fseventsd`, `revisiond`).
+- **Spotlight system daemons** (`mds` running as `root`, `mds_stores` running as `_mds_stores`) — non-root `lsof` cannot observe them; when a drive is busy with no user-visible holders, Cast Off explains that a system service such as Spotlight may be holding the drive, offers **Eject When Free**, and provides a shortcut to Spotlight Privacy Settings.
+- **Processes owned by root or other users.**
 
 ## Build it
 
@@ -52,31 +64,34 @@ cd cast-off
 ./build.sh
 ```
 
-This installs `CastOff.app` into `~/Applications` and opens it. Look for the eject icon in your menu bar. There's no prebuilt download yet.
+`./build.sh` compiles, ad-hoc signs, smoke-verifies `--version`, performs a rollback-safe install into `~/Applications/CastOff.app`, and opens it. Use `./build.sh --build-only` to build into `build/CastOff.app` without installing, or `./build.sh --no-open` to install without launching.
 
 ## Command line
-
-The app's executable also works from Terminal:
 
 ```sh
 BIN=~/Applications/CastOff.app/Contents/MacOS/CastOff
 
-$BIN --list                     # Show drives and what's holding them. Changes nothing.
-$BIN --eject "My Drive"         # Eject, the same way the menu does.
-$BIN --eject "My Drive" --wait  # Keep waiting until the drive is free.
-$BIN --login on                 # on, off, or status
+$BIN --help                                    # Usage and exit codes
+$BIN --list [--json]                           # Show drives and inspected holders
+$BIN --inspect "My Drive" [--json]             # Inspect one drive without changing anything
+$BIN --eject "My Drive" [--dry-run]            # Normal eject (+ single verified indexer stop)
+$BIN --eject "My Drive" --quit-apps            # Also gracefully quit GUI apps holding the drive
+$BIN --eject "My Drive" --eject-nested-images  # Eject nested disk images first
+$BIN --eject "My Drive" --stop-backup          # Stop an active Time Machine backup cleanly
+$BIN --eject "My Drive" --stop-analysis        # Also stop Apple analysis services (SIGTERM)
+$BIN --eject "My Drive" --stop-cli             # Also stop user non-shell CLI jobs (SIGTERM)
+$BIN --eject "My Drive" --close-finder         # Close Finder windows showing the drive
+$BIN --eject "My Drive" --wait --timeout 120   # Passive wait until free (bounded)
+$BIN --login on|off|status                     # Manage Start at Login
 ```
+
+Targets may be a unique volume name, exact mount path (`/Volumes/My Drive`), or physical disk ID (`disk4`). Ambiguous volume names are rejected with exit code `64`. While a macOS Disk Arbitration request is pending after a timeout, the CLI keeps holding its locks cooperatively (even across `SIGTERM`) until macOS finishes; only an uncatchable `SIGKILL` or an explicit `SIGINT` (Ctrl+C) releases locks early with a warning.
 
 ## Tests
 
-`Tests/disk-image-tests.sh` runs Cast Off against throwaway disk images. It doesn't touch real drives or stop real services.
-
-## Other options
-
-- [Jettison](https://stclairsoft.com/Jettison/) is a mature paid app that can also quit root-owned processes through a helper.
-- [Ejecta](https://ejecta-web.pages.dev/) names what's blocking a drive.
-- [Ejectify](https://github.com/nielsmouthaan/ejectify-macos) unmounts drives automatically when your Mac sleeps.
+- `./Tests/run-unit-tests.sh` — Fast, deterministic Swift unit tests for all parsers, error classification, safety invariants, PID/disk reuse, spoof rejection, cancelled saves, and cancellation.
+- `./Tests/disk-image-tests.sh` — Hardened integration tests against uniquely named, ownership-verified throwaway disk images (testing real AppKit GUI apps, cancelled Quit, nested DMGs, shell `cwd`, stubborn `SIGTERM`-ignoring processes, spoofed `mdworker` rejection, multi-volume disks, and passive `--wait`/`--timeout`).
 
 ## License
 
-[MIT](LICENSE)
+Cast Off's source code is licensed under the [MIT License](LICENSE). The bundled Fraunces web font in `docs/fonts/` is licensed separately under the [SIL Open Font License 1.1](docs/fonts/OFL.txt).
