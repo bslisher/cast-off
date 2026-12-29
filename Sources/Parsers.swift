@@ -484,20 +484,32 @@ func parseCLIArguments(_ args: [String]) -> Result<CLICommand, CLIParseError> {
             mode = "--list"
         case "--inspect":
             guard mode == nil else { return .failure(.message("Cannot combine --inspect with \(mode!).")) }
-            guard idx + 1 < tokens.count, !tokens[idx + 1].hasPrefix("-") else {
-                return .failure(.message("--inspect requires a volume name, mount path, or disk ID."))
+            if idx + 2 < tokens.count && tokens[idx + 1] == "--" {
+                mode = "--inspect"
+                idx += 2
+                target = tokens[idx]
+            } else {
+                guard idx + 1 < tokens.count, !tokens[idx + 1].hasPrefix("-") else {
+                    return .failure(.message("--inspect requires a volume name, mount path, or disk ID."))
+                }
+                mode = "--inspect"
+                idx += 1
+                target = tokens[idx]
             }
-            mode = "--inspect"
-            idx += 1
-            target = tokens[idx]
         case "--eject":
             guard mode == nil else { return .failure(.message("Cannot combine --eject with \(mode!).")) }
-            guard idx + 1 < tokens.count, !tokens[idx + 1].hasPrefix("-") else {
-                return .failure(.message("--eject requires a volume name, mount path, or disk ID."))
+            if idx + 2 < tokens.count && tokens[idx + 1] == "--" {
+                mode = "--eject"
+                idx += 2
+                target = tokens[idx]
+            } else {
+                guard idx + 1 < tokens.count, !tokens[idx + 1].hasPrefix("-") else {
+                    return .failure(.message("--eject requires a volume name, mount path, or disk ID."))
+                }
+                mode = "--eject"
+                idx += 1
+                target = tokens[idx]
             }
-            mode = "--eject"
-            idx += 1
-            target = tokens[idx]
         case "--login":
             guard mode == nil else { return .failure(.message("Cannot combine --login with \(mode!).")) }
             guard idx + 1 < tokens.count else {

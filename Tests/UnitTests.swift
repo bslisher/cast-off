@@ -1852,6 +1852,122 @@ func testRefusesRootAndAmbiguousTargetsAndCancellation() {
     }
 }
 
+func testV1ReleaseEdgeCasesAndPresentationHelpers() {
+    // 1. lsof parser: Unicode (emoji, accented NFC/NFD, CJK), spaces, parentheses, colons, missing uid
+    let unicodeLsof = [
+        "p401\0cBackup App (Helper)\0",
+        "f3\0ar\0tREG\0n/Volumes/📸 Photos Café 日本語/Project (2026): final.mov",
+        "f4\0aw\0tREG\0n/Volumes/📸 Photos Café 日本語/draft.tmp",
+        "fcwd\0a \0tDIR\0n/Volumes/📸 Photos Café 日本語",
+        "p402\0cmy-cli\0u501\0",
+        "f5\0ar\0tREG\0n",
+    ].joined(separator: "\n").data(using: .utf8)!
+    let parsedUnicode = parseLsofRecords(unicodeLsof)
+    checkEqual("lsof parses Unicode and missing-uid processes", parsedUnicode.count, 2)
+    checkEqual("lsof preserves spaces and parentheses in command", parsedUnicode[0].command, "Backup App (Helper)")
+    check("lsof handles missing uid cleanly", parsedUnicode[0].uid == nil)
+    checkEqual("lsof preserves emoji, CJK, accents, colons in path", parsedUnicode[0].handles[0].path, "/Volumes/📸 Photos Café 日本語/Project (2026): final.mov")
+    check("lsof detects write handle alongside read handles", parsedUnicode[0].handles[1].accessMode == .write)
+    check("lsof cwd with blank access mode is affirmatively non-writing", parsedUnicode[0].handles[2].isAffirmativelyNonWriting)
+    checkEqual("lsof handles empty path field cleanly", parsedUnicode[1].handles[0].path, "")
+
+    // 2. CLI `--` separator for hyphen-prefixed volume names + Unicode targets
+    checkEqual("CLI --eject -- -Backup parses hyphenated volume name",
+               parseCLIArguments(["CastOff", "--eject", "--", "-Backup", "--dry-run"]),
+               .success(.eject(target: "-Backup", expectIdentity: nil, ejectOnly: false, options: EjectOptions(dryRun: true), wait: false, waitTimeout: 300.0, json: false)))
+    checkEqual("CLI --inspect -- -Scratch --json parses hyphenated volume name",
+               parseCLIArguments(["CastOff", "--inspect", "--", "-Scratch", "--json"]),
+               .success(.inspect(target: "-Scratch", json: true)))
+    checkEqual("CLI --eject Unicode volume with spaces parses cleanly",
+               parseCLIArguments(["CastOff", "--eject", "📸 Photos Café"]),
+               .success(.eject(target: "📸 Photos Café", expectIdentity: nil, ejectOnly: false, options: EjectOptions(), wait: false, waitTimeout: 300.0, json: false)))
+
+    // 3. Target resolution with Unicode, spaces, trailing slash, and hyphen-prefixed volume names
+    let hyphenDrive = makeDrive(bsd: "disk9", volName: "-Backup", volPath: "/Volumes/-Backup", mediaUUID: "M-HYP", volUUID: "V-HYP")
+    let emojiDrive = makeDrive(bsd: "disk10", volName: "📸 Photos Café", volPath: "/Volumes/📸 Photos Café", mediaUUID: "M-UNI", volUUID: "V-UNI")
+    if case .matched(let d) = resolveTarget("-Backup", in: [hyphenDrive, emojiDrive]) {
+        checkEqual("resolveTarget matches hyphen-prefixed volume name", d.id, "disk9")
+    } else {
+        check("resolveTarget matches hyphen-prefixed volume name", false)
+    }
+    if case .matched(let d) = resolveTarget("/Volumes/📸 Photos Café/", in: [hyphenDrive, emojiDrive]) {
+        checkEqual("resolveTarget matches Unicode mount path with trailing slash", d.id, "disk10")
+    } else {
+        check("resolveTarget matches Unicode mount path with trailing slash", false)
+    }
+
+    // 4. Volume equality/hash invariance when free space changes (critical for EjectEngine safety checks!)
+    let v1 = Volume(
+        name: "WorkSSD", path: "/Volumes/WorkSSD", bsdName: "disk4s1",
+        volumeUUID: "UUID-1", fsidVal0: 10, fsidVal1: 20,
+        totalCapacityBytes: 2_000_000_000_000, availableCapacityBytes: 500_000_000_000
+    )
+    let v2 = Volume(
+        name: "WorkSSD", path: "/Volumes/WorkSSD", bsdName: "disk4s1",
+        volumeUUID: "UUID-1", fsidVal0: 10, fsidVal1: 20,
+        totalCapacityBytes: 2_000_000_000_000, availableCapacityBytes: 499_990_000_000
+    )
+    let vDifferentUUID = Volume(
+        name: "WorkSSD", path: "/Volumes/WorkSSD", bsdName: "disk4s1",
+        volumeUUID: "UUID-2", fsidVal0: 10, fsidVal1: 20,
+        totalCapacityBytes: 2_000_000_000_000, availableCapacityBytes: 500_000_000_000
+    )
+    check("Volume equality ignores fluctuating availableCapacityBytes", v1 == v2 && v1.hashValue == v2.hashValue)
+    check("Volume equality still detects volumeUUID change", v1 != vDifferentUUID)
+
+    // 5. Backwards-compatible decoding of v0.2.0 Volume JSON (no capacity fields)
+    let legacyVolumeJSON = """
+    {"name":"OldBackup","path":"/Volumes/OldBackup","bsdName":"disk5s2","volumeUUID":"VOL-OLD","fsidVal0":1,"fsidVal1":2}
+    """.data(using: .utf8)!
+    let decodedLegacy = try? JSONDecoder().decode(Volume.self, from: legacyVolumeJSON)
+    check("legacy v0.2.0 Volume JSON decodes cleanly with nil capacity",
+          decodedLegacy != nil && decodedLegacy?.name == "OldBackup" && decodedLegacy?.totalCapacityBytes == nil && decodedLegacy?.availableCapacityBytes == nil)
+
+    // 6. Media symbols & storage summary / menu subtitle formatting
+    let idPhys = DriveIdentity(bsdName: "disk4", devicePath: "IO:/usb/4", mediaUUID: "M4", appearanceTime: 100.0, volumeUUIDs: ["UUID-1"])
+    let usbDrive = Drive(id: "disk4", identity: idPhys, volumes: [v1], mediaName: "Samsung T7", protocolName: "USB", topology: .singleStore)
+    checkEqual("USB physical drive uses externaldrive.fill", usbDrive.menuSymbolName, "externaldrive.fill")
+    check("USB drive subtitle includes free space and protocol",
+          usbDrive.menuSubtitle?.contains("free of") == true && usbDrive.menuSubtitle?.contains("USB") == true)
+
+    let sdDrive = Drive(id: "disk5", identity: idPhys, volumes: [v1], mediaName: "SDXC", protocolName: "Secure Digital", topology: .singleStore)
+    checkEqual("SD card uses sdcard.fill", sdDrive.menuSymbolName, "sdcard.fill")
+
+    let dmgDrive = Drive(id: "disk6", identity: idPhys, volumes: [v1], mediaName: "Install.dmg", protocolName: "Disk Image", topology: .singleStore)
+    checkEqual("Disk image uses opticaldiscdrive.fill", dmgDrive.menuSymbolName, "opticaldiscdrive.fill")
+    check("Disk image subtitle labels Disk Image", dmgDrive.menuSubtitle?.contains("Disk Image") == true)
+
+    let multiDrive = Drive(id: "disk7", identity: idPhys, volumes: [v1], mediaName: "RAID", protocolName: "Thunderbolt", topology: .multiStore)
+    checkEqual("Multi-store container uses badge exclamation icon", multiDrive.menuSymbolName, "externaldrive.fill.badge.exclamationmark")
+    check("Multi-store subtitle notes multi-disk container", multiDrive.menuSubtitle?.contains("Multi-disk container") == true)
+
+    // Shared APFS container (two volumes reporting identical container total) does not double-count total
+    let apfsA = Volume(name: "Data", path: "/Volumes/Data", bsdName: "disk8s1", volumeUUID: "A", fsidVal0: 1, fsidVal1: 1, totalCapacityBytes: 1_000_000_000_000, availableCapacityBytes: 400_000_000_000)
+    let apfsB = Volume(name: "Archive", path: "/Volumes/Archive", bsdName: "disk8s2", volumeUUID: "B", fsidVal0: 1, fsidVal1: 2, totalCapacityBytes: 1_000_000_000_000, availableCapacityBytes: 400_000_000_000)
+    let apfsDrive = Drive(id: "disk8", identity: idPhys, volumes: [apfsA, apfsB], mediaName: "NVMe", protocolName: "Thunderbolt", topology: .singleStore)
+    check("Multi-volume APFS drive reports 2 volumes and single container total (1 TB, not 2 TB)",
+          apfsDrive.menuSubtitle?.contains("2 volumes") == true
+          && apfsDrive.storageSummary?.contains("1 TB") == true
+          && apfsDrive.storageSummary?.contains("2 TB") == false)
+
+    // 7. Login shell (-zsh) & Finder close-windows script boundary normalization
+    let loginShellInfo = makeInfo(pid: 777, path: "/bin/zsh", name: "-zsh", appleSigned: true)
+    let loginShellHolder = classifyHolder(
+        pid: 777, info: loginShellInfo, fallbackName: "-zsh", fallbackUID: 501,
+        handles: [OpenFileHandle(fdType: "cwd", fileType: "DIR", accessMode: .none, path: "/Volumes/WorkSSD/repo")],
+        source: .lsof, currentUID: 501
+    )
+    checkEqual("login shell (-zsh) classified as .shell", loginShellHolder.category, .shell)
+    check("login shell guidance tells user to cd ~", loginShellHolder.guidance.contains("cd ~"))
+
+    check("Finder close-windows script normalizes trailing slash before starts-with match",
+          LiveProcessController.finderCloseWindowsScript.contains("does not end with \"/\"")
+          && LiveProcessController.finderCloseWindowsScript.contains("starts with (volPath as text)"))
+
+    // 8. AppInfo version fallback sanity
+    check("AppInfo.version is non-empty", !AppInfo.version.isEmpty)
+}
+
 // MARK: - Run All Unit Tests
 
 @main
@@ -1871,6 +1987,7 @@ struct UnitTestRunner {
         testAutoStopNeverLoopsAndLiveControllerIdentitySafety()
         testPassiveWaitPeriodicProbeAndDeadlineAndPermanentError()
         testRefusesRootAndAmbiguousTargetsAndCancellation()
+        testV1ReleaseEdgeCasesAndPresentationHelpers()
 
         print("\nUnit tests: \(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)

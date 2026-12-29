@@ -1041,34 +1041,37 @@ final class LiveProcessController: ProcessControlling {
         )
     }
 
+    static let finderCloseWindowsScript = """
+    on run argv
+        set closedCount to 0
+        tell application "Finder"
+            set winList to every Finder window
+            repeat with w in winList
+                try
+                    set targetPath to POSIX path of (target of w as alias)
+                    if targetPath does not end with "/" then
+                        set targetPath to targetPath & "/"
+                    end if
+                    repeat with volPath in argv
+                        if targetPath starts with (volPath as text) then
+                            close w
+                            set closedCount to closedCount + 1
+                            exit repeat
+                        end if
+                    end repeat
+                end try
+            end repeat
+        end tell
+        return closedCount as text
+    end run
+    """
+
     func closeFinderWindows(onVolumePaths paths: [String], isCancelled: () -> Bool) -> (closed: Bool, error: String?) {
         if isCancelled() { return (false, "Cancelled") }
         guard !paths.isEmpty else { return (false, nil) }
 
-        let script = """
-        on run argv
-            set closedCount to 0
-            tell application "Finder"
-                set winList to every Finder window
-                repeat with w in winList
-                    try
-                        set targetPath to POSIX path of (target of w as alias)
-                        repeat with volPath in argv
-                            if targetPath starts with (volPath as text) then
-                                close w
-                                set closedCount to closedCount + 1
-                                exit repeat
-                            end if
-                        end repeat
-                    end try
-                end repeat
-            end tell
-            return closedCount as text
-        end run
-        """
-
         let normalized = paths.map { normalizeDirectoryPrefix($0) }
-        let res = runSubprocess("/usr/bin/osascript", ["-e", script, "--"] + normalized, timeout: 10.0, isCancelled: isCancelled)
+        let res = runSubprocess("/usr/bin/osascript", ["-e", Self.finderCloseWindowsScript, "--"] + normalized, timeout: 10.0, isCancelled: isCancelled)
         if res.cancelled { return (false, "Cancelled") }
         if res.timedOut { return (false, "Timed out asking Finder to close windows") }
         if res.status != 0 {

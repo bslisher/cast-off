@@ -268,7 +268,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
 
         if drives.isEmpty && pendingRetries.isEmpty {
-            addDisabled("No external drives", to: menu)
+            let emptyItem = NSMenuItem(title: "No External Drives Connected", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            emptyItem.image = NSImage(systemSymbolName: "externaldrive", accessibilityDescription: "No external drives")
+            menu.addItem(emptyItem)
         } else {
             for drive in drives {
                 menu.addItem(item(for: drive))
@@ -290,14 +293,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 retryItem.isEnabled = driveStates[retryDrive.id] == nil
                 retryItem.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Retry physical eject for \(retryDrive.name)")
                 retryItem.toolTip = "Volumes were unmounted, but physical eject failed. Click to retry eject-only (refuses if volumes remounted)."
+                if #available(macOS 14.4, *) {
+                    retryItem.subtitle = "Unmounted — not safe to unplug yet"
+                }
                 menu.addItem(retryItem)
-                addDisabled("   Unmounted, but not safe to unplug yet", to: menu)
+                if #unavailable(macOS 14.4) {
+                    addDisabled("   Unmounted, but not safe to unplug yet", to: menu)
+                }
             }
             if drives.count > 1 {
                 menu.addItem(NSMenuItem.separator())
                 let ejectAll = NSMenuItem(title: "Eject All External Drives", action: #selector(ejectAllClicked), keyEquivalent: "e")
                 ejectAll.target = self
                 ejectAll.isEnabled = drives.contains { driveStates[$0.id] == nil }
+                ejectAll.image = NSImage(systemSymbolName: "eject.circle.fill", accessibilityDescription: "Eject all external drives")
                 menu.addItem(ejectAll)
             }
         }
@@ -309,6 +318,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             let submenu = NSMenu()
             submenu.autoenablesItems = false
             activity.forEach { addDisabled($0, to: submenu) }
+            submenu.addItem(NSMenuItem.separator())
+            let copyLog = NSMenuItem(title: "Copy Activity Log", action: #selector(copyActivityClicked), keyEquivalent: "")
+            copyLog.target = self
+            submenu.addItem(copyLog)
+            let clearLog = NSMenuItem(title: "Clear Recent Activity", action: #selector(clearActivityClicked), keyEquivalent: "")
+            clearLog.target = self
+            submenu.addItem(clearLog)
             recent.submenu = submenu
             menu.addItem(recent)
         }
@@ -320,11 +336,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             login.state = .on
         case .requiresApproval:
             login.state = .mixed
+            login.toolTip = "Needs approval in System Settings > Login Items."
         default:
             login.state = .off
         }
         menu.addItem(login)
 
+        let about = NSMenuItem(title: "About Cast Off…", action: #selector(showAboutClicked), keyEquivalent: "")
+        about.target = self
+        menu.addItem(about)
+
+        menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit Cast Off", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
 
@@ -342,12 +364,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let inspectItem = NSMenuItem(title: "Inspect What's Using It…", action: #selector(inspectClicked(_:)), keyEquivalent: "")
         inspectItem.target = self
         inspectItem.representedObject = drive
+        inspectItem.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
         sub.addItem(inspectItem)
 
         let waitItem = NSMenuItem(title: "Eject When Free (Passive Wait)", action: #selector(waitClicked(_:)), keyEquivalent: "")
         waitItem.target = self
         waitItem.representedObject = drive
+        waitItem.image = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
         sub.addItem(waitItem)
+
+        if !drive.volumes.isEmpty {
+            sub.addItem(NSMenuItem.separator())
+
+            let openItem = NSMenuItem(
+                title: drive.volumes.count > 1 ? "Open Volumes in Finder" : "Open in Finder",
+                action: #selector(openInFinderClicked(_:)),
+                keyEquivalent: ""
+            )
+            openItem.target = self
+            openItem.representedObject = drive
+            openItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+            sub.addItem(openItem)
+
+            let copyPathItem = NSMenuItem(
+                title: drive.volumes.count > 1 ? "Copy Mount Paths" : "Copy Mount Path",
+                action: #selector(copyMountPathClicked(_:)),
+                keyEquivalent: ""
+            )
+            copyPathItem.target = self
+            copyPathItem.representedObject = drive
+            copyPathItem.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+            sub.addItem(copyPathItem)
+        }
+
+        sub.addItem(NSMenuItem.separator())
+        let diskUtilItem = NSMenuItem(title: "Open Disk Utility…", action: #selector(openDiskUtilityClicked), keyEquivalent: "")
+        diskUtilItem.target = self
+        diskUtilItem.image = NSImage(systemSymbolName: "internaldrive", accessibilityDescription: nil)
+        sub.addItem(diskUtilItem)
 
         more.submenu = sub
         return more
@@ -370,20 +424,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             }
         } else {
             // Direct 1-click eject item (no submenu attached so AppKit fires the action immediately).
-            let prefix = drive.volumes.count > 1 ? "Eject Disk: " : "Eject "
+            let prefix: String
+            if drive.mediaKind == .diskImage {
+                prefix = "Detach "
+            } else if drive.volumes.count > 1 {
+                prefix = "Eject Disk: "
+            } else {
+                prefix = "Eject "
+            }
             item = NSMenuItem(title: prefix + drive.name, action: #selector(ejectClicked(_:)), keyEquivalent: "")
             item.target = self
-            if drive.isMultiStore {
-                item.toolTip = "Part of a multi-disk APFS/RAID container; Cast Off will not auto-eject."
-            } else if drive.volumes.count > 1 {
-                item.toolTip = "These volumes share physical disk \(drive.id), so they eject together."
-            } else {
-                item.toolTip = "Click to eject physical disk \(drive.id)"
+            if #available(macOS 14.4, *), let subtitle = drive.menuSubtitle {
+                item.subtitle = subtitle
             }
+            var tipParts: [String] = []
+            if let subtitle = drive.menuSubtitle {
+                tipParts.append(subtitle)
+            }
+            if drive.isMultiStore {
+                tipParts.append("Part of a multi-disk APFS/RAID container; Cast Off will not auto-eject.")
+            } else if drive.volumes.count > 1 {
+                tipParts.append("These volumes share physical disk \(drive.id), so they eject together.")
+            } else {
+                tipParts.append("Click to eject physical disk \(drive.id).")
+            }
+            item.toolTip = tipParts.joined(separator: " — ")
         }
 
         item.representedObject = drive
-        item.image = NSImage(systemSymbolName: "externaldrive.fill", accessibilityDescription: "External drive \(drive.name)")
+        let kindLabel = drive.mediaKind == .diskImage ? "Disk image" : "External drive"
+        item.image = NSImage(systemSymbolName: drive.menuSymbolName, accessibilityDescription: "\(kindLabel) \(drive.name)")
         return item
     }
 
@@ -444,6 +514,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     @objc private func waitClicked(_ sender: NSMenuItem) {
         guard let drive = sender.representedObject as? Drive else { return }
         startWatching(drive)
+    }
+
+    @objc private func openInFinderClicked(_ sender: NSMenuItem) {
+        guard let drive = sender.representedObject as? Drive else { return }
+        for vol in drive.volumes {
+            NSWorkspace.shared.open(URL(fileURLWithPath: vol.path))
+        }
+    }
+
+    @objc private func copyMountPathClicked(_ sender: NSMenuItem) {
+        guard let drive = sender.representedObject as? Drive else { return }
+        let paths = drive.volumes.map(\.path).joined(separator: "\n")
+        guard !paths.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(paths, forType: .string)
+        record("\(drive.name): copied mount path to clipboard")
+    }
+
+    @objc private func openDiskUtilityClicked() {
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Disk Utility.app"))
+    }
+
+    @objc private func copyActivityClicked() {
+        guard !activity.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(activity.joined(separator: "\n"), forType: .string)
+    }
+
+    @objc private func clearActivityClicked() {
+        activity.removeAll()
+    }
+
+    @objc private func showAboutClicked() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Cast Off"
+        let buildSuffix = AppInfo.buildNumber.map { " (\($0))" } ?? ""
+        alert.informativeText = """
+        Version \(AppInfo.version)\(buildSuffix)
+
+        Safely unties and ejects external Mac drives without ever force-ejecting or sending SIGKILL.
+
+        • In-process Disk Arbitration unmount & physical eject
+        • Verified Apple-signed read-only indexer auto-stop
+        • Graceful cooperative Quit for open apps & nested images
+        • MIT License
+        """
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Website…")
+        alert.addButton(withTitle: "GitHub…")
+        let response = alert.runModal()
+        if response == .alertSecondButtonReturn {
+            NSWorkspace.shared.open(AppInfo.websiteURL)
+        } else if response == .alertThirdButtonReturn {
+            NSWorkspace.shared.open(AppInfo.repositoryURL)
+        }
     }
 
     @objc private func cancelClicked(_ sender: NSMenuItem) {
@@ -1118,7 +1245,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             // Preserve the named eject success flash across routine DiskMonitor refreshes.
             setStatus(symbol: flash.symbol, text: flash.text, accessibility: "Cast Off: \(flash.text)")
         } else {
-            setStatus(symbol: "eject.fill", text: "", accessibility: "Cast Off — External Drive Ejector")
+            let count = monitor?.currentDrives.count ?? 0
+            let pendingCount = recovery.unmountedPendingEject.count
+            let detail: String
+            if pendingCount > 0 {
+                detail = pendingCount == 1
+                    ? "Cast Off — 1 drive awaiting physical eject retry"
+                    : "Cast Off — \(pendingCount) drives awaiting physical eject retry"
+            } else if count == 0 {
+                detail = "Cast Off — No external drives connected"
+            } else if count == 1 {
+                detail = "Cast Off — 1 external drive connected"
+            } else {
+                detail = "Cast Off — \(count) external drives connected"
+            }
+            let symbol = pendingCount > 0 ? "exclamationmark.triangle.fill" : "eject.fill"
+            setStatus(symbol: symbol, text: "", accessibility: detail)
         }
     }
 
@@ -1138,6 +1280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: accessibility)
         statusItem.button?.image?.isTemplate = true
         statusItem.button?.title = text.isEmpty ? "" : " \(text)"
+        statusItem.button?.toolTip = accessibility
         statusItem.button?.setAccessibilityLabel(accessibility)
     }
 

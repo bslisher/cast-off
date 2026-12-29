@@ -4,8 +4,23 @@ import Foundation
 // MARK: - App Metadata & Exit Codes
 
 enum AppInfo {
-    static let version = "0.2.0"
+    static let fallbackVersion = "1.0.0-rc1"
     static let bundleIdentifier = "io.github.bslisher.CastOff"
+    static let repositoryURL = URL(string: "https://github.com/bslisher/cast-off")!
+    static let websiteURL = URL(string: "https://bslisher.github.io/cast-off/")!
+
+    static var version: String {
+        if let bundleVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+           !bundleVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return bundleVersion
+        }
+        return fallbackVersion
+    }
+
+    static var buildNumber: String? {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+    }
 }
 
 enum ExitCode: Int32 {
@@ -28,6 +43,88 @@ struct Volume: Equatable, Hashable, Codable {
     let volumeUUID: String?
     let fsidVal0: Int32
     let fsidVal1: Int32
+    /// Informational capacity metrics for UI/CLI display. Intentionally excluded from
+    /// `Equatable` and `Hashable` so normal free-space fluctuations during background writes
+    /// never invalidate attachment/inventory identity checks in `EjectEngine`.
+    let totalCapacityBytes: Int64?
+    let availableCapacityBytes: Int64?
+
+    init(
+        name: String,
+        path: String,
+        bsdName: String,
+        volumeUUID: String?,
+        fsidVal0: Int32,
+        fsidVal1: Int32,
+        totalCapacityBytes: Int64? = nil,
+        availableCapacityBytes: Int64? = nil
+    ) {
+        self.name = name
+        self.path = path
+        self.bsdName = bsdName
+        self.volumeUUID = volumeUUID
+        self.fsidVal0 = fsidVal0
+        self.fsidVal1 = fsidVal1
+        self.totalCapacityBytes = totalCapacityBytes
+        self.availableCapacityBytes = availableCapacityBytes
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, path, bsdName, volumeUUID, fsidVal0, fsidVal1, totalCapacityBytes, availableCapacityBytes
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.path = try c.decode(String.self, forKey: .path)
+        self.bsdName = try c.decode(String.self, forKey: .bsdName)
+        self.volumeUUID = try c.decodeIfPresent(String.self, forKey: .volumeUUID)
+        self.fsidVal0 = try c.decode(Int32.self, forKey: .fsidVal0)
+        self.fsidVal1 = try c.decode(Int32.self, forKey: .fsidVal1)
+        self.totalCapacityBytes = try c.decodeIfPresent(Int64.self, forKey: .totalCapacityBytes)
+        self.availableCapacityBytes = try c.decodeIfPresent(Int64.self, forKey: .availableCapacityBytes)
+    }
+
+    static func == (lhs: Volume, rhs: Volume) -> Bool {
+        lhs.name == rhs.name
+            && lhs.path == rhs.path
+            && lhs.bsdName == rhs.bsdName
+            && lhs.volumeUUID == rhs.volumeUUID
+            && lhs.fsidVal0 == rhs.fsidVal0
+            && lhs.fsidVal1 == rhs.fsidVal1
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(name)
+        hasher.combine(path)
+        hasher.combine(bsdName)
+        hasher.combine(volumeUUID)
+        hasher.combine(fsidVal0)
+        hasher.combine(fsidVal1)
+    }
+
+    var storageSummary: String? {
+        formatVolumeCapacity(totalBytes: totalCapacityBytes, availableBytes: availableCapacityBytes)
+    }
+}
+
+func formatByteCount(_ bytes: Int64) -> String {
+    let formatter = ByteCountFormatter()
+    formatter.countStyle = .file
+    formatter.allowedUnits = bytes >= 1_000_000 ? [.useMB, .useGB, .useTB, .usePB] : [.useKB, .useMB]
+    formatter.includesUnit = true
+    formatter.isAdaptive = true
+    return formatter.string(fromByteCount: max(0, bytes))
+}
+
+func formatVolumeCapacity(totalBytes: Int64?, availableBytes: Int64?) -> String? {
+    guard let total = totalBytes, total > 0 else { return nil }
+    let totalStr = formatByteCount(total)
+    if let avail = availableBytes, avail >= 0 {
+        let clampedAvail = min(avail, total)
+        return "\(formatByteCount(clampedAvail)) free of \(totalStr)"
+    }
+    return totalStr
 }
 
 /// Captures the unique physical attachment of a disk so a recycled BSD name
@@ -373,6 +470,59 @@ struct Drive: Equatable, Hashable, Codable {
             return mediaName ?? id
         }
         return volumes.map(\.name).joined(separator: ", ")
+    }
+
+    /// Appropriate SF Symbol reflecting media type and topology for menu items.
+    var menuSymbolName: String {
+        if isMultiStore {
+            return "externaldrive.fill.badge.exclamationmark"
+        }
+        if mediaKind == .diskImage {
+            return "opticaldiscdrive.fill"
+        }
+        if let proto = protocolName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           proto == "Secure Digital" || proto == "SD"
+        {
+            return "sdcard.fill"
+        }
+        return "externaldrive.fill"
+    }
+
+    /// Compact storage summary aggregated across volumes on this drive.
+    /// For APFS volumes sharing a container, uses the maximum reported volume total so
+    /// shared container space is not double-counted.
+    var storageSummary: String? {
+        let totals = volumes.compactMap(\.totalCapacityBytes).filter { $0 > 0 }
+        guard let primaryTotal = totals.max() else { return nil }
+        let avails = volumes.compactMap(\.availableCapacityBytes).filter { $0 >= 0 }
+        if volumes.count == 1 {
+            return formatVolumeCapacity(totalBytes: primaryTotal, availableBytes: avails.first)
+        }
+        // When multiple volumes share an APFS container they typically report identical totals;
+        // if totals differ (distinct HFS+/ExFAT partitions), sum them.
+        let distinctTotals = Set(totals)
+        let combinedTotal: Int64 = distinctTotals.count == 1 ? primaryTotal : totals.reduce(0, +)
+        let combinedAvail: Int64? = avails.isEmpty ? nil : (distinctTotals.count == 1 ? avails.min() : avails.reduce(0, +))
+        return formatVolumeCapacity(totalBytes: combinedTotal, availableBytes: combinedAvail)
+    }
+
+    /// Concise secondary metadata line for menu subtitles (macOS 14+) and tooltips.
+    var menuSubtitle: String? {
+        var parts: [String] = []
+        if isMultiStore {
+            parts.append("Multi-disk container")
+        } else if volumes.count > 1 {
+            parts.append("\(volumes.count) volumes")
+        }
+        if let storage = storageSummary {
+            parts.append(storage)
+        }
+        if mediaKind == .diskImage {
+            parts.append("Disk Image")
+        } else if let proto = protocolName?.trimmingCharacters(in: .whitespacesAndNewlines), !proto.isEmpty {
+            parts.append(proto)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 

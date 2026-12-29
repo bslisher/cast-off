@@ -54,7 +54,7 @@ Processes with spoofed names (or Simulator runtime copies under `/private/var/ru
 - **Spotlight system daemons** (`mds` running as `root`, `mds_stores` running as `_mds_stores`) — non-root `lsof` cannot observe them; when a drive is busy with no user-visible holders, Cast Off explains that a system service such as Spotlight may be holding the drive, offers **Eject When Free**, and provides a shortcut to Spotlight Privacy Settings.
 - **Processes owned by root or other users.**
 
-## Build it
+## Build & release
 
 You need macOS 13 or later and Xcode or its Command Line Tools.
 
@@ -64,7 +64,16 @@ cd cast-off
 ./build.sh
 ```
 
-`./build.sh` compiles, ad-hoc signs, smoke-verifies `--version`, performs a rollback-safe install into `~/Applications/CastOff.app`, and opens it. Use `./build.sh --build-only` to build into `build/CastOff.app` without installing, or `./build.sh --no-open` to install without launching.
+`./build.sh` generates `AppIcon.icns`, compiles, ad-hoc signs, smoke-verifies `--version`, performs an atomic lock-gated install into `~/Applications/CastOff.app`, and opens it.
+
+Build options:
+- `./build.sh --build-only` — Build into `build/CastOff.app` without installing or launching.
+- `./build.sh --no-open` — Install without launching the menu bar app.
+- `./build.sh --universal` — Build a universal binary (`arm64` + `x86_64`) via `lipo`.
+- `./build.sh --test` — Run `./Tests/run-unit-tests.sh` before building.
+- `./build.sh --universal --test --dmg` — Run unit tests, build a universal `.app`, and package `build/CastOff-<version>.dmg` + `.sha256` checksum (without touching `~/Applications`).
+
+See [CHANGELOG.md](CHANGELOG.md) for release notes (currently `1.0.0-rc1`).
 
 ## Command line
 
@@ -73,8 +82,8 @@ BIN=~/Applications/CastOff.app/Contents/MacOS/CastOff
 
 $BIN --help                                    # Usage and exit codes
 $BIN --list [--json]                           # Show drives and inspected holders
-$BIN --inspect "My Drive" [--json]             # Inspect one drive without changing anything
-$BIN --eject "My Drive" [--dry-run]            # Normal eject (+ single verified indexer stop)
+$BIN --inspect [--] "My Drive" [--json]        # Inspect one drive without changing anything
+$BIN --eject [--] "My Drive" [--dry-run]       # Normal eject (+ single verified indexer stop)
 $BIN --eject "My Drive" --quit-apps            # Also gracefully quit GUI apps holding the drive
 $BIN --eject "My Drive" --eject-nested-images  # Eject nested disk images first
 $BIN --eject "My Drive" --stop-backup          # Stop an active Time Machine backup cleanly

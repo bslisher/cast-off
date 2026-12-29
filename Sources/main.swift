@@ -40,8 +40,8 @@ private func printUsage() {
     Usage:
       CastOff                              Launch the menu bar app
       CastOff --list [--json]              List external drives and inspected holders
-      CastOff --inspect <target> [--json]  Inspect a single drive without making changes
-      CastOff --eject <target> [options]   Eject a drive (volume name, mount path, or disk ID)
+      CastOff --inspect [--] <target> [--json]  Inspect a single drive without making changes
+      CastOff --eject [--] <target> [options]   Eject a drive (volume name, mount path, or disk ID)
       CastOff --login on|off|status        Manage Start at Login
       CastOff --version                    Show version
       CastOff --help                       Show this help
@@ -79,7 +79,8 @@ private func formatInspection(_ inspection: DriveInspection) {
     let proto = d.protocolName.map { " [\($0)]" } ?? ""
     print("\(d.name)  physical disk: \(d.id)\(proto)")
     for vol in d.volumes {
-        print("  volume: \(vol.name) (\(vol.path), \(vol.bsdName))")
+        let capNote = vol.storageSummary.map { ", \($0)" } ?? ""
+        print("  volume: \(vol.name) (\(vol.path), \(vol.bsdName)\(capNote))")
     }
     if d.isMultiStore {
         print("  warning: multi-disk APFS/RAID container (not eligible for automatic eject)")

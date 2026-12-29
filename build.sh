@@ -3,6 +3,9 @@
 # Options:
 #   --build-only   Compile into build/CastOff.app without installing or launching.
 #   --no-open      Install without launching the menu bar app.
+#   --universal    Build a universal binary (arm64 + x86_64) via lipo.
+#   --test         Run deterministic unit tests (Tests/run-unit-tests.sh).
+#   --dmg          Build build/CastOff-<version>.dmg + SHA-256 checksum (implies --build-only).
 # Set INSTALL_DIR to install somewhere else.
 
 set -euo pipefail
@@ -10,12 +13,22 @@ cd "$(dirname "$0")"
 
 BUILD_ONLY=0
 NO_OPEN=0
+UNIVERSAL=0
+RUN_TESTS=0
+MAKE_DMG=0
+
 for arg in "$@"; do
     case "$arg" in
         --build-only) BUILD_ONLY=1 ;;
         --no-open) NO_OPEN=1 ;;
+        --universal) UNIVERSAL=1 ;;
+        --test) RUN_TESTS=1 ;;
+        --dmg)
+            MAKE_DMG=1
+            BUILD_ONLY=1
+            ;;
         -h|--help)
-            echo "Usage: ./build.sh [--build-only] [--no-open]"
+            echo "Usage: ./build.sh [--build-only] [--no-open] [--universal] [--test] [--dmg]"
             exit 0
             ;;
         *)
@@ -25,40 +38,100 @@ for arg in "$@"; do
     esac
 done
 
+command -v swiftc >/dev/null || { echo "swiftc not found. Install Xcode or run: xcode-select --install" >&2; exit 1; }
+
+if [ "$RUN_TESTS" -eq 1 ]; then
+    echo "Running unit tests..."
+    bash Tests/run-unit-tests.sh
+fi
+
 INSTALL_DIR="${INSTALL_DIR:-$HOME/Applications}"
 if [ "$BUILD_ONLY" -eq 1 ]; then
     BUILT="build/CastOff.app"
-    rm -rf build
+    rm -rf "$BUILT"
+    mkdir -p build
 else
     # Stage ON the destination filesystem (`$INSTALL_DIR`) so the final swap uses
-    # same-filesystem POSIX `os.rename` rather than a cross-volume copy that could leave a partial bundle.
+    # same-filesystem POSIX `renamex_np` / `os.rename` rather than a cross-volume copy.
     mkdir -p "$INSTALL_DIR"
     STAGE_DIR="$(mktemp -d "$INSTALL_DIR/.castoff-stage.XXXXXX")"
     trap 'rm -rf "$STAGE_DIR"' EXIT
     BUILT="$STAGE_DIR/CastOff.app"
 fi
 
-command -v swiftc >/dev/null || { echo "swiftc not found. Install Xcode or run: xcode-select --install" >&2; exit 1; }
-
-mkdir -p "$BUILT/Contents/MacOS"
+mkdir -p "$BUILT/Contents/MacOS" "$BUILT/Contents/Resources"
 cp Resources/Info.plist "$BUILT/Contents/Info.plist"
 
-echo "Compiling..."
-swiftc -O -swift-version 5 \
-    -target "$(uname -m)-apple-macos13.0" \
-    -framework AppKit \
-    -framework DiskArbitration \
-    -framework IOKit \
-    -framework Security \
-    -framework ServiceManagement \
-    -framework UserNotifications \
-    Sources/*.swift \
-    -o "$BUILT/Contents/MacOS/CastOff"
+# Build AppIcon.icns from Resources/make-icon.swift if missing or stale.
+ICNS="Resources/AppIcon.icns"
+if [ ! -f "$ICNS" ] || [ Resources/make-icon.swift -nt "$ICNS" ]; then
+    echo "Generating AppIcon.icns..."
+    ICON_WORK="$(mktemp -d)"
+    ICONSET="$ICON_WORK/AppIcon.iconset"
+    mkdir -p "$ICONSET"
+    swift Resources/make-icon.swift "$ICON_WORK/icon-1024.png"
+    for s in 16 32 128 256 512; do
+        sips -z "$s" "$s" "$ICON_WORK/icon-1024.png" --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
+        sips -z "$((s * 2))" "$((s * 2))" "$ICON_WORK/icon-1024.png" --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$ICONSET" -o "$ICNS"
+    rm -rf "$ICON_WORK"
+fi
+cp "$ICNS" "$BUILT/Contents/Resources/AppIcon.icns"
+
+SWIFT_FRAMEWORKS=(
+    -framework AppKit
+    -framework DiskArbitration
+    -framework IOKit
+    -framework Security
+    -framework ServiceManagement
+    -framework UserNotifications
+)
+
+if [ "$UNIVERSAL" -eq 1 ]; then
+    echo "Compiling universal binary (arm64 + x86_64)..."
+    BIN_WORK="$(mktemp -d)"
+    swiftc -O -swift-version 5 \
+        -target "arm64-apple-macos13.0" \
+        "${SWIFT_FRAMEWORKS[@]}" \
+        Sources/*.swift \
+        -o "$BIN_WORK/CastOff-arm64"
+    swiftc -O -swift-version 5 \
+        -target "x86_64-apple-macos13.0" \
+        "${SWIFT_FRAMEWORKS[@]}" \
+        Sources/*.swift \
+        -o "$BIN_WORK/CastOff-x86_64"
+    lipo -create "$BIN_WORK/CastOff-arm64" "$BIN_WORK/CastOff-x86_64" -output "$BUILT/Contents/MacOS/CastOff"
+    rm -rf "$BIN_WORK"
+else
+    echo "Compiling ($(uname -m))..."
+    swiftc -O -swift-version 5 \
+        -target "$(uname -m)-apple-macos13.0" \
+        "${SWIFT_FRAMEWORKS[@]}" \
+        Sources/*.swift \
+        -o "$BUILT/Contents/MacOS/CastOff"
+fi
 
 codesign --force --sign - "$BUILT"
 
 # Smoke-verify the freshly built binary before touching any existing installation.
 "$BUILT/Contents/MacOS/CastOff" --version >/dev/null
+
+if [ "$MAKE_DMG" -eq 1 ]; then
+    VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+    DMG_PATH="build/CastOff-${VERSION}.dmg"
+    DMG_STAGE="$(mktemp -d)"
+    cp -R "$BUILT" "$DMG_STAGE/CastOff.app"
+    ln -s /Applications "$DMG_STAGE/Applications"
+    rm -f "$DMG_PATH" "${DMG_PATH}.sha256"
+    echo "Creating $DMG_PATH..."
+    hdiutil create -quiet -volname "Cast Off ${VERSION}" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
+    rm -rf "$DMG_STAGE"
+    shasum -a 256 "$DMG_PATH" > "${DMG_PATH}.sha256"
+    echo "Packaged $PWD/$DMG_PATH"
+    cat "${DMG_PATH}.sha256"
+    exit 0
+fi
 
 if [ "$BUILD_ONLY" -eq 1 ]; then
     echo "Built $PWD/$BUILT"
@@ -76,13 +149,26 @@ TARGET="$INSTALL_DIR/CastOff.app"
 # Because `LOCK_EX` on `_operation_gate.lock` is held through the swap, no new eject can start
 # in the gap between checking locks, quitting the app, and replacing the bundle.
 python3 - "$BUILT" "$TARGET" <<'PY'
-import ctypes, fcntl, glob, os, plistlib, signal, subprocess, sys, time
+import ctypes, fcntl, glob, os, plistlib, re, signal, subprocess, sys, time
 
 built, target = sys.argv[1], sys.argv[2]
 target_exe = os.path.join(target, "Contents", "MacOS", "CastOff")
 lock_dir = os.path.expanduser("~/Library/Caches/io.github.bslisher.CastOff/locks")
 os.makedirs(lock_dir, exist_ok=True)
 gate_path = os.path.join(lock_dir, "_operation_gate.lock")
+
+def parse_semver_core(raw):
+    if not raw or not isinstance(raw, str):
+        return (0, 0, 0)
+    core = raw.strip().split("-", 1)[0].split("+", 1)[0]
+    nums = []
+    for part in core.split("."):
+        m = re.match(r"^(\d+)", part)
+        if m:
+            nums.append(int(m.group(1)))
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums[:3])
 
 gate_fd = os.open(gate_path, os.O_CREAT | os.O_RDWR, 0o600)
 try:
@@ -153,7 +239,7 @@ try:
                         installed_ver = plistlib.load(f).get("CFBundleShortVersionString")
                 except Exception:
                     installed_ver = None
-            if not installed_ver or tuple(int(x) for x in installed_ver.split(".") if x.isdigit()) < (0, 2, 0):
+            if parse_semver_core(installed_ver) < (0, 2, 0):
                 sys.stderr.write(f"Error: an older CastOff ({installed_ver or 'unknown'}) is running at {target}. Please quit it from the menu bar before upgrading.\n")
                 sys.exit(1)
 

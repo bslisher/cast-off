@@ -477,13 +477,24 @@ final class LiveDiskBackend: DiskBackend {
             let volBSD = (volDesc[kDADiskDescriptionMediaBSDNameKey as String] as? String) ?? ""
             let volUUID = uuidString(volDesc[kDADiskDescriptionVolumeUUIDKey as String])
 
+            let capValues = try? mountURL.resourceValues(forKeys: [
+                .volumeTotalCapacityKey,
+                .volumeAvailableCapacityForImportantUsageKey,
+                .volumeAvailableCapacityKey,
+            ])
+            let totalBytes: Int64? = capValues?.volumeTotalCapacity.map { Int64($0) }
+            let availBytes: Int64? = capValues?.volumeAvailableCapacityForImportantUsage
+                ?? capValues?.volumeAvailableCapacity.map { Int64($0) }
+
             let volume = Volume(
                 name: volName,
                 path: mountPath,
                 bsdName: volBSD,
                 volumeUUID: volUUID,
                 fsidVal0: fs.f_fsid.val.0,
-                fsidVal1: fs.f_fsid.val.1
+                fsidVal1: fs.f_fsid.val.1,
+                totalCapacityBytes: totalBytes,
+                availableCapacityBytes: availBytes
             )
 
             let detectedTopology: DiskTopology
