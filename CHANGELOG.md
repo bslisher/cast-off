@@ -20,9 +20,15 @@ All notable changes to Cast Off are documented here.
 - Included volume storage capacity summaries in `--list` and `--inspect` output (and optional fields in `--json`).
 - Fixed pre-release semver comparison in `build.sh`'s atomic upgrader (handling suffixes like `-rc1` cleanly).
 
+### External Photos Libraries & Apple Background Services
+- Added read-only Apple media/search readers (`WallpaperImageExtension`, `PhotosReliveWidget`, `searchtoold`) to the verified read-only stateless auto-stop list (auto-downgraded to confirmable whenever a write handle is present).
+- Reclassified user-owned, Apple-signed Photos and background services (`photolibraryd`, `cloudphotod`, `Siri AI`, and future macOS system extensions) as explicitly confirmable `SIGTERM` targets instead of dead-end `protectedDaemon` blocks (`fseventsd`, `revisiond`, Spotlight `mds*`, Time Machine, Finder copies, and root processes stay strictly protected).
+- Added **consumer-first teardown ordering** (read-only readers → extensions/analysis → `cloudphotod` → `photolibraryd` last) so coupled XPC consumers do not respawn `photolibraryd` before `DADiskUnmount`.
+- Added a one-click **Select all Apple background services** master toggle in the remediation alert (still safe-by-default unchecked), `⚠️ writing` / `(pauses Photos/iCloud sync)` cues, and `--stop-apple-services` as a CLI alias for `--stop-analysis`.
+
 ### Build, Packaging & Tests
 - Added `--universal` (arm64 + x86_64 via `lipo`), `--test` (runs unit tests), and `--dmg` (packages `build/CastOff-<version>.dmg` + `.sha256` checksum) to `build.sh`.
-- Expanded deterministic Swift unit tests to 212 checks covering Unicode/space/colon `lsof` records, hyphen-prefixed volume names, capacity-invariant `Volume` equality, v0.2.0 persisted JSON compatibility, media icons/subtitles, shared APFS container sizing, and login-shell classification.
+- Expanded deterministic Swift unit tests to 226 checks (plus 96 real disk-image integration checks = 322 total) covering Unicode/space/colon `lsof` records, hyphen-prefixed volume names, capacity-invariant `Volume` equality, v0.2.0 persisted JSON compatibility, media icons/subtitles, shared APFS container sizing, login-shell classification, and consumer-first Photos/Apple daemon teardown.
 
 ## 0.2.0
 

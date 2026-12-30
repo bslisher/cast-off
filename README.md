@@ -32,17 +32,18 @@ Cast Off diagnoses what is holding your drive and helps you end those jobs **nic
    - **Nested disk images**: Normal non-force eject of the verified mounted `.dmg`/`.sparsebundle` first, then the outer drive.
    - **Time Machine**: Optional user-confirmed stop via `tmutil stopbackup` (unchecked by default; explicitly discloses that macOS's `tmutil stopbackup` is global and cancels whichever backup session is currently active, after Cast Off confirms this drive is the active destination).
    - **Finder windows**: Close Finder windows pointing at the drive via AppleScript (never kills or restarts Finder, and refused if a fresh scan is incomplete, a Finder copy is active, or Finder holds write/unverified handles).
-   - **Apple analysis/preview services** (`photoanalysisd`, `mediaanalysisd`, `QuickLookUIService`): Optional user-confirmed graceful `SIGTERM` (unchecked by default).
+   - **Apple background & Photos library services** (`photoanalysisd`, `mediaanalysisd`, `QuickLookUIService`, `photolibraryd`, `cloudphotod`, and other user-owned Apple extensions such as `Siri AI`): Optional user-confirmed graceful `SIGTERM` (unchecked by default, with a one-click **Select all** toggle when multiple services are present). Stopped in **consumer-first order** (read-only readers → analysis/extensions → `cloudphotod` → `photolibraryd` last right before unmount) so coupled XPC consumers do not respawn `photolibraryd` mid-eject.
    - **User CLI jobs**: Optional user-confirmed graceful `SIGTERM` (unchecked by default; writing processes are flagged with a warning).
    - **Eject When Free**: Pure passive wait with backoff. Never signals processes while waiting, periodically attempts a normal non-force OS eject (handling non-blocking `O_EVTONLY` watchers), and stops immediately on disconnect, replacement, or permanent non-busy errors.
 
 ## Verified automatic stop list
 
-Cast Off only auto-stops a process when **all** of these hold: owned by the current non-root user, signed by Apple (`anchor apple`), read-only handles only on the drive, verified PID instance start time, and exact executable path under `/System/Library/`:
+Cast Off only auto-stops a process when **all** of these hold: owned by the current non-root user, signed by Apple (`anchor apple`), read-only handles only on the drive, verified PID instance start time, and exact executable path under `/System/Library/` or `/System/Applications/`:
 
 - `mdworker`, `mdworker_shared`, `corespotlightd`, `managedcorespotlightd`
 - `QuickLookSatellite`, `com.apple.quicklook.ThumbnailsAgent`, `quicklookd`
 - `iconservicesagent`
+- `searchtoold`, `WallpaperImageExtension`, `PhotosReliveWidget`
 
 Processes with spoofed names (or Simulator runtime copies under `/private/var/run/com.apple.security.cryptexd/`) are rejected.
 
@@ -50,7 +51,7 @@ Processes with spoofed names (or Simulator runtime copies under `/private/var/ru
 
 - **Shells** (`zsh`, `bash`, `sh`, `fish`, etc.) with their current directory on the drive — Cast Off shows the exact folder and tells you to `cd ~` in that terminal.
 - **Active Finder copies** (`DesktopServicesHelper`).
-- **Photos & iCloud sync services** (`photolibraryd`, `cloudphotod`) and other Apple system services/extensions (`WallpaperImageExtension`, `Siri AI`, `fseventsd`, `revisiond`).
+- **Core macOS filesystem daemons** (`fseventsd`, `revisiond`).
 - **Spotlight system daemons** (`mds` running as `root`, `mds_stores` running as `_mds_stores`) — non-root `lsof` cannot observe them; when a drive is busy with no user-visible holders, Cast Off explains that a system service such as Spotlight may be holding the drive, offers **Eject When Free**, and provides a shortcut to Spotlight Privacy Settings.
 - **Processes owned by root or other users.**
 
@@ -87,7 +88,7 @@ $BIN --eject [--] "My Drive" [--dry-run]       # Normal eject (+ single verified
 $BIN --eject "My Drive" --quit-apps            # Also gracefully quit GUI apps holding the drive
 $BIN --eject "My Drive" --eject-nested-images  # Eject nested disk images first
 $BIN --eject "My Drive" --stop-backup          # Stop an active Time Machine backup cleanly
-$BIN --eject "My Drive" --stop-analysis        # Also stop Apple analysis services (SIGTERM)
+$BIN --eject "My Drive" --stop-apple-services  # Also stop Apple background & Photos services (alias: --stop-analysis)
 $BIN --eject "My Drive" --stop-cli             # Also stop user non-shell CLI jobs (SIGTERM)
 $BIN --eject "My Drive" --close-finder         # Close Finder windows showing the drive
 $BIN --eject "My Drive" --wait --timeout 120   # Passive wait until free (bounded)
