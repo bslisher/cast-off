@@ -6,10 +6,10 @@ import Security
 // MARK: - Strict Policy & Allowlists
 
 enum ProcessPolicy {
-    /// Verified Apple-signed, stateless, read-only indexing and thumbnailing services under
-    /// `/System/Library/` that macOS restarts automatically on demand and that hold no user work.
-    /// Each verified PID instance is eligible for at most ONE automatic graceful `SIGTERM`
-    /// (only when all handles on the drive are read-only and owned by the current user).
+    /// Verified Apple-signed, stateless, read-only indexing, thumbnailing, and media reader services
+    /// under `/System/Library/` or `/System/Applications/` that macOS restarts automatically on demand
+    /// and that hold no user work. Each verified PID instance is eligible for at most ONE automatic
+    /// graceful `SIGTERM` (only when all handles on the drive are read-only and owned by the current user).
     static let autoStopStatelessPaths: Set<String> = [
         "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mdworker",
         "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mdworker_shared",
@@ -19,6 +19,9 @@ enum ProcessPolicy {
         "/System/Library/Frameworks/QuickLookThumbnailing.framework/Support/com.apple.quicklook.ThumbnailsAgent",
         "/System/Library/Frameworks/QuickLook.framework/Versions/A/Resources/quicklookd.app/Contents/MacOS/quicklookd",
         "/System/Library/CoreServices/iconservicesagent",
+        "/System/Library/PrivateFrameworks/OmniSearch.framework/Versions/A/searchtoold",
+        "/System/Library/ExtensionKit/Extensions/WallpaperImageExtension.appex/Contents/MacOS/WallpaperImageExtension",
+        "/System/Applications/Photos.app/Contents/PlugIns/PhotosReliveWidget.appex/Contents/MacOS/PhotosReliveWidget",
     ]
 
     /// Verified Apple-signed user analysis/preview services under `/System/Library/`.
@@ -27,6 +30,15 @@ enum ProcessPolicy {
         "/System/Library/PrivateFrameworks/PhotoAnalysis.framework/Versions/A/Support/photoanalysisd",
         "/System/Library/PrivateFrameworks/MediaAnalysis.framework/Versions/A/mediaanalysisd",
         "/System/Library/Frameworks/QuickLookUI.framework/Versions/A/XPCServices/QuickLookUIService.xpc/Contents/MacOS/QuickLookUIService",
+    ]
+
+    /// User-owned Apple Photos library & iCloud Photos daemons.
+    /// Never auto-stopped silently; offered as explicit user-confirmed graceful `SIGTERM`
+    /// and ordered LAST in consumer-first teardown (`cloudphotod` before `photolibraryd`)
+    /// so coupled XPC consumers do not respawn them before unmount.
+    static let confirmablePhotosDaemonPaths: Set<String> = [
+        "/System/Library/PrivateFrameworks/PhotoLibraryServices.framework/Versions/A/Support/photolibraryd",
+        "/System/Library/PrivateFrameworks/CloudPhotoLibrary.framework/Versions/A/Support/cloudphotod",
     ]
 
     static let spotlightDaemonPaths: Set<String> = [
@@ -44,11 +56,26 @@ enum ProcessPolicy {
     ]
 
     static let protectedAppleDaemonPaths: Set<String> = [
-        "/System/Library/PrivateFrameworks/PhotoLibraryServices.framework/Versions/A/Support/photolibraryd",
-        "/System/Library/PrivateFrameworks/CloudPhotoLibrary.framework/Versions/A/Support/cloudphotod",
         "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
         "/System/Library/PrivateFrameworks/GenerationalStorage.framework/Versions/A/Support/revisiond",
     ]
+
+    /// Returns teardown priority for confirmable Apple background services so XPC consumers
+    /// exit BEFORE the Photos library daemons they talk to (`launchd` won't respawn `photolibraryd`).
+    /// Lower value = stopped earlier.
+    static func appleServiceStopPriority(executablePath: String?, processName: String) -> Int {
+        if executablePath == "/System/Library/PrivateFrameworks/PhotoLibraryServices.framework/Versions/A/Support/photolibraryd"
+            || processName == "photolibraryd"
+        {
+            return 2
+        }
+        if executablePath == "/System/Library/PrivateFrameworks/CloudPhotoLibrary.framework/Versions/A/Support/cloudphotod"
+            || processName == "cloudphotod"
+        {
+            return 1
+        }
+        return 0
+    }
 
     static let shellNames: Set<String> = [
         "sh", "bash", "zsh", "fish", "tcsh", "csh", "ksh", "dash", "nu", "pwsh", "elvish", "xonsh",
@@ -162,6 +189,7 @@ func classifyHolder(
 
     let isOwnedByCurrentUser = (uid == currentUID) && (currentUID != 0)
     let isSystemPath = exePath?.hasPrefix("/System/Library/") == true
+    let isAppleAllowlistPath = isSystemPath || (exePath?.hasPrefix("/System/Applications/") == true)
 
     // 1. Spotlight system daemons (mds, mds_stores)
     if let path = exePath, ProcessPolicy.spotlightDaemonPaths.contains(path)
@@ -202,17 +230,12 @@ func classifyHolder(
         )
     }
 
-    // 4. Protected Apple daemons (photolibraryd, cloudphotod, fseventsd, revisiond)
+    // 4. Strictly protected core Apple filesystem daemons (fseventsd, revisiond)
     if (exePath.map { ProcessPolicy.protectedAppleDaemonPaths.contains($0) } == true)
-        || processName == "photolibraryd" || processName == "cloudphotod"
         || processName == "fseventsd" || processName == "revisiond"
     {
         let guidance: String
-        if processName == "photolibraryd" {
-            guidance = "Photos library service is still finishing work. Wait for it to complete."
-        } else if processName == "cloudphotod" {
-            guidance = "iCloud Photos sync (cloudphotod) is updating your Photos library. Wait for it to finish."
-        } else if processName == "fseventsd" {
+        if processName == "fseventsd" {
             guidance = "macOS is flushing filesystem event logs. Wait a moment and retry."
         } else {
             guidance = "macOS system service (\(processName)) is using this drive. Wait for it to finish."
@@ -225,8 +248,32 @@ func classifyHolder(
         )
     }
 
-    // 5. Verified Apple-signed stateless indexers/thumbnailers (strict path + anchor apple + current user + verified non-writing handles)
-    if isOwnedByCurrentUser, isSystemPath, isAppleSigned,
+    // 4b. User-owned Apple Photos library & iCloud Photos daemons (confirmable, never auto-stopped)
+    if (exePath.map { ProcessPolicy.confirmablePhotosDaemonPaths.contains($0) } == true)
+        || processName == "photolibraryd" || processName == "cloudphotod"
+    {
+        if isOwnedByCurrentUser, isAppleSigned, isSystemPath {
+            let guidance = processName == "cloudphotod"
+                ? "iCloud Photos sync (cloudphotod) is holding this drive. Can be asked to quit cleanly (SIGTERM) on confirmation; sync pauses until reconnected."
+                : "Photos library service (photolibraryd) is holding this drive. Can be asked to quit cleanly (SIGTERM) on confirmation; resumes when reconnected."
+            return Holder(
+                pid: pid, uid: uid, processName: processName, displayName: processName,
+                executablePath: exePath, bundleIdentifier: nil, owningAppPID: nil, owningAppName: nil,
+                owningAppInstanceID: nil, instanceID: instanceID, category: .appleAnalysisService, source: source,
+                isAppleSigned: true, handles: handles, guidance: guidance
+            )
+        }
+        return Holder(
+            pid: pid, uid: uid, processName: processName, displayName: processName,
+            executablePath: exePath, bundleIdentifier: nil, owningAppPID: nil, owningAppName: nil,
+            owningAppInstanceID: nil, instanceID: instanceID, category: .protectedDaemon, source: source,
+            isAppleSigned: isAppleSigned, handles: handles,
+            guidance: "macOS Photos daemon (\(processName)) is using this drive. Wait for it to finish."
+        )
+    }
+
+    // 5. Verified Apple-signed stateless indexers/thumbnailers/readers (strict path + anchor apple + current user + verified non-writing handles)
+    if isOwnedByCurrentUser, isAppleAllowlistPath, isAppleSigned,
        let path = exePath, ProcessPolicy.autoStopStatelessPaths.contains(path)
     {
         let verifiedReadOnly = !handles.isEmpty && handles.allSatisfy(\.isAffirmativelyNonWriting)
@@ -237,7 +284,7 @@ func classifyHolder(
             category: verifiedReadOnly ? .appleStatelessIndexer : .appleAnalysisService,
             source: source, isAppleSigned: true, handles: handles,
             guidance: verifiedReadOnly
-                ? "Apple background indexing/thumbnail service; safe to ask to quit nicely."
+                ? "Apple background indexing/thumbnail/media reader service; safe to ask to quit nicely."
                 : "Apple background service (\(processName)) has unverified or write handles on this drive."
         )
     }
@@ -340,15 +387,21 @@ func classifyHolder(
         )
     }
 
-    // 10b. Other Apple-signed macOS system services/extensions/non-regular system apps
+    // 10b. Other user-owned Apple-signed macOS background services/extensions (e.g. Siri AI, widgets).
+    // Never auto-stopped silently; offered as explicit user-confirmed graceful SIGTERM so new
+    // macOS extensions holding external libraries don't permanently block ejection.
     if isAppleSigned && isAppleSystemServicePath {
+        let hasWrites = handles.contains { $0.accessMode.isWriting }
+        let guidance = hasWrites
+            ? "macOS background service (\(processName)) has open write handles on this drive. Can be asked to quit cleanly (SIGTERM) on confirmation."
+            : "macOS background service (\(processName)) is using this drive. Can be asked to quit cleanly (SIGTERM) on confirmation."
         return Holder(
             pid: pid, uid: uid, processName: processName, displayName: processName,
             executablePath: exePath, bundleIdentifier: info?.runningAppBundleID,
             owningAppPID: nil, owningAppName: nil, owningAppInstanceID: nil,
-            instanceID: instanceID, category: .protectedDaemon, source: source,
+            instanceID: instanceID, category: .appleAnalysisService, source: source,
             isAppleSigned: true, handles: handles,
-            guidance: "macOS system service (\(processName)) is using this drive. Wait for it to release the drive."
+            guidance: guidance
         )
     }
 

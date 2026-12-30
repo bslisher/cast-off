@@ -1106,6 +1106,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             )
         }
 
+        var serviceButtons: [NSButton] = []
+        let serviceMasterToggle: NSButton?
+        let serviceGroupController: AlertCheckboxGroupController?
+
+        if remediation.stopAnalysisServices.count >= 2 {
+            let toggle = NSButton(
+                checkboxWithTitle: "Select all \(remediation.stopAnalysisServices.count) Apple background services (consumer-first order)",
+                target: nil,
+                action: nil
+            )
+            toggle.state = .off
+            toggle.font = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+            toggle.setAccessibilityLabel(toggle.title)
+            stack.addArrangedSubview(toggle)
+            serviceMasterToggle = toggle
+            serviceGroupController = AlertCheckboxGroupController(master: toggle)
+        } else {
+            serviceMasterToggle = nil
+            serviceGroupController = nil
+        }
+
         for svc in remediation.stopAnalysisServices {
             guard let inst = svc.instanceID else { continue }
             let target = ApprovedProcessTarget(
@@ -1114,11 +1135,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 category: .appleAnalysisService,
                 bundleIdentifier: nil
             )
-            addCheckbox(
-                title: "Ask background service \(svc.displayName) (PID \(svc.pid)) to quit (SIGTERM)",
-                checked: false,
-                action: .stopAnalysisServices(targets: [target])
-            )
+            let writeTag = svc.hasOpenWrites ? " ⚠️ writing" : ""
+            let photosNote = (svc.processName == "photolibraryd" || svc.processName == "cloudphotod")
+                ? " (pauses Photos/iCloud sync)"
+                : ""
+            let title = "Ask \(svc.displayName) (PID \(svc.pid))\(writeTag) to quit (SIGTERM)\(photosNote)"
+            let btn = NSButton(checkboxWithTitle: title, target: nil, action: nil)
+            btn.state = .off
+            btn.lineBreakMode = .byTruncatingMiddle
+            btn.setAccessibilityLabel(title)
+            stack.addArrangedSubview(btn)
+            choices.append(CheckboxChoice(button: btn, action: .stopAnalysisServices(targets: [target])))
+            serviceButtons.append(btn)
+        }
+
+        if let groupController = serviceGroupController {
+            groupController.bind(children: serviceButtons)
         }
 
         for cli in remediation.stopCLIProcesses {
@@ -1139,12 +1171,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
 
         if !choices.isEmpty {
-            let containerWidth: CGFloat = 440
-            let contentHeight = CGFloat(choices.count) * 24 + 12
+            let totalRows = choices.count + (serviceMasterToggle != nil ? 1 : 0)
+            let containerWidth: CGFloat = 460
+            let contentHeight = CGFloat(totalRows) * 24 + 12
             stack.frame = NSRect(x: 0, y: 0, width: containerWidth - 20, height: contentHeight)
 
-            if choices.count > 6 {
-                let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: containerWidth, height: 160))
+            if totalRows > 6 {
+                let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: containerWidth, height: 170))
                 scroll.hasVerticalScroller = true
                 scroll.drawsBackground = false
                 scroll.documentView = stack
@@ -1165,7 +1198,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 waitBtn.keyEquivalent = "\r"
             }
 
-            let response = alert.runModal()
+            let response = withExtendedLifetime(serviceGroupController) {
+                alert.runModal()
+            }
             if response == .alertFirstButtonReturn {
                 let selected = choices.filter { $0.button.state == .on }.map(\.action)
                 // Even if user unchecked all boxes (e.g. after manually closing a window/shell),
@@ -1319,6 +1354,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
         completionHandler([.banner, .sound])
+    }
+}
+
+/// Synchronizes a "Select all background services" master checkbox with individual service checkboxes
+/// inside the modal remediation alert. Kept alive via `withExtendedLifetime` for the modal duration.
+private final class AlertCheckboxGroupController: NSObject {
+    private weak var master: NSButton?
+    private var children: [NSButton] = []
+
+    init(master: NSButton) {
+        self.master = master
+        super.init()
+        master.target = self
+        master.action = #selector(masterToggled(_:))
+    }
+
+    func bind(children: [NSButton]) {
+        self.children = children
+        for child in children {
+            child.target = self
+            child.action = #selector(childToggled(_:))
+        }
+    }
+
+    @objc private func masterToggled(_ sender: NSButton) {
+        let targetState: NSControl.StateValue = (sender.state == .on) ? .on : .off
+        for child in children {
+            child.state = targetState
+        }
+    }
+
+    @objc private func childToggled(_ sender: NSButton) {
+        guard let master = master else { return }
+        let onCount = children.filter { $0.state == .on }.count
+        if onCount == 0 {
+            master.state = .off
+        } else if onCount == children.count {
+            master.state = .on
+        } else {
+            master.state = .mixed
+        }
     }
 }
 

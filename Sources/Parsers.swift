@@ -528,7 +528,7 @@ func parseCLIArguments(_ args: [String]) -> Result<CLICommand, CLIParseError> {
             options.autoStopSafeIndexers = false
         case "--quit-apps":
             options.quitApps = true
-        case "--stop-analysis":
+        case "--stop-analysis", "--stop-apple-services":
             options.stopAnalysisServices = true
         case "--stop-cli":
             options.stopCLIProcesses = true

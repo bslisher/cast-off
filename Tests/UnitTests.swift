@@ -469,7 +469,14 @@ func testClassificationAndSpoofRejection() {
     check("shell under Terminal is classified as .shell with cd ~ guidance", shTerm.category == .shell && shTerm.guidance.contains("cd ~"))
 
     let cp = classifyHolder(pid: 105, info: makeInfo(pid: 105, path: "/System/Library/PrivateFrameworks/CloudPhotoLibrary.framework/Support/cloudphotod", name: "cloudphotod"), fallbackName: "cloudphotod", fallbackUID: 501, handles: [writeHandle], source: .lsof, currentUID: 501)
-    check("cloudphotod classified as protectedDaemon", cp.category == .protectedDaemon)
+    check("user-owned Apple-signed cloudphotod classified as confirmable .appleAnalysisService (NOT auto-stoppable)",
+          cp.category == .appleAnalysisService && !cp.isAutoStoppable)
+
+    let cpRoot = classifyHolder(pid: 115, info: makeInfo(pid: 115, uid: 0, path: "/System/Library/PrivateFrameworks/CloudPhotoLibrary.framework/Support/cloudphotod", name: "cloudphotod"), fallbackName: "cloudphotod", fallbackUID: 0, handles: [writeHandle], source: .lsof, currentUID: 501)
+    check("root-owned cloudphotod stays protectedDaemon", cpRoot.category == .protectedDaemon)
+
+    let fsev = classifyHolder(pid: 116, info: makeInfo(pid: 116, uid: 501, path: "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd", name: "fseventsd"), fallbackName: "fseventsd", fallbackUID: 501, handles: [readHandle], source: .lsof, currentUID: 501)
+    check("fseventsd stays strictly protectedDaemon", fsev.category == .protectedDaemon)
 
     let mds = classifyHolder(pid: 924, info: makeInfo(pid: 924, uid: 308, path: "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mds_stores", name: "mds_stores"), fallbackName: "mds_stores", fallbackUID: nil, handles: [], source: .dissenter, currentUID: 501)
     check("mds_stores classified as spotlightDaemon", mds.category == .spotlightDaemon)
@@ -1968,6 +1975,124 @@ func testV1ReleaseEdgeCasesAndPresentationHelpers() {
     check("AppInfo.version is non-empty", !AppInfo.version.isEmpty)
 }
 
+// MARK: - 11. External Photos Library & Consumer-First Apple Services Tests
+
+func testExternalPhotosLibraryAppleServicesPolicyAndOrder() {
+    let readHandle = OpenFileHandle(fdType: "4", fileType: "REG", accessMode: .read, path: "/Volumes/T7/Photos Library.photoslibrary/database/Photos.sqlite")
+    let writeHandle = OpenFileHandle(fdType: "6", fileType: "REG", accessMode: .readWrite, path: "/Volumes/T7/Photos Library.photoslibrary/database/Photos.sqlite")
+
+    let wallpaperPath = "/System/Library/ExtensionKit/Extensions/WallpaperImageExtension.appex/Contents/MacOS/WallpaperImageExtension"
+    let widgetPath = "/System/Applications/Photos.app/Contents/PlugIns/PhotosReliveWidget.appex/Contents/MacOS/PhotosReliveWidget"
+    let searchPath = "/System/Library/PrivateFrameworks/OmniSearch.framework/Versions/A/searchtoold"
+    let siriPath = "/System/Applications/Siri AI.app/Contents/MacOS/Siri AI"
+    let mediaPath = "/System/Library/PrivateFrameworks/MediaAnalysis.framework/Versions/A/mediaanalysisd"
+    let cloudPath = "/System/Library/PrivateFrameworks/CloudPhotoLibrary.framework/Versions/A/Support/cloudphotod"
+    let photoLibPath = "/System/Library/PrivateFrameworks/PhotoLibraryServices.framework/Versions/A/Support/photolibraryd"
+
+    // Read-only Apple media readers -> auto-stoppable stateless indexers; writing -> confirmable only
+    let wpRO = classifyHolder(pid: 201, info: makeInfo(pid: 201, path: wallpaperPath, name: "WallpaperImageExtension"), fallbackName: "WallpaperImageExtension", fallbackUID: 501, handles: [readHandle], source: .lsof, currentUID: 501)
+    check("read-only WallpaperImageExtension is auto-stoppable .appleStatelessIndexer", wpRO.category == .appleStatelessIndexer && wpRO.isAutoStoppable)
+
+    let wpRW = classifyHolder(pid: 201, info: makeInfo(pid: 201, path: wallpaperPath, name: "WallpaperImageExtension"), fallbackName: "WallpaperImageExtension", fallbackUID: 501, handles: [writeHandle], source: .lsof, currentUID: 501)
+    check("writing WallpaperImageExtension degrades to confirmable .appleAnalysisService", wpRW.category == .appleAnalysisService && !wpRW.isAutoStoppable)
+
+    let widgetRO = classifyHolder(pid: 202, info: makeInfo(pid: 202, path: widgetPath, name: "PhotosReliveWidget"), fallbackName: "PhotosReliveWidget", fallbackUID: 501, handles: [readHandle], source: .lsof, currentUID: 501)
+    check("read-only PhotosReliveWidget under /System/Applications is auto-stoppable .appleStatelessIndexer", widgetRO.category == .appleStatelessIndexer && widgetRO.isAutoStoppable)
+
+    let searchRO = classifyHolder(pid: 203, info: makeInfo(pid: 203, path: searchPath, name: "searchtoold"), fallbackName: "searchtoold", fallbackUID: 501, handles: [readHandle], source: .lsof, currentUID: 501)
+    check("read-only searchtoold is auto-stoppable .appleStatelessIndexer", searchRO.category == .appleStatelessIndexer && searchRO.isAutoStoppable)
+
+    // User-owned Apple-signed Siri AI, photolibraryd, cloudphotod -> confirmable .appleAnalysisService (NOT protectedDaemon, NOT auto-stoppable)
+    let siri = classifyHolder(pid: 204, info: makeInfo(pid: 204, path: siriPath, name: "Siri AI"), fallbackName: "Siri AI", fallbackUID: 501, handles: [writeHandle], source: .lsof, currentUID: 501)
+    check("user-owned Apple-signed Siri AI is confirmable .appleAnalysisService", siri.category == .appleAnalysisService && !siri.isAutoStoppable)
+
+    let pld = classifyHolder(pid: 205, info: makeInfo(pid: 205, path: photoLibPath, name: "photolibraryd"), fallbackName: "photolibraryd", fallbackUID: 501, handles: [writeHandle], source: .lsof, currentUID: 501)
+    check("user-owned Apple-signed photolibraryd is confirmable .appleAnalysisService", pld.category == .appleAnalysisService && !pld.isAutoStoppable)
+
+    // CLI alias --stop-apple-services
+    if case .success(.eject(_, _, _, let opts, _, _, _)) = parseCLIArguments(["CastOff", "--eject", "disk6", "--stop-apple-services"]) {
+        check("--stop-apple-services alias enables stopAnalysisServices", opts.stopAnalysisServices)
+    } else {
+        check("--stop-apple-services alias parses cleanly", false)
+    }
+
+    // Consumer-first teardown ordering in performEject(--stop-analysis):
+    // Expect WallpaperImageExtension (auto-stop reader, 201) -> mediaanalysisd/Siri AI (204/206) -> cloudphotod (207) -> photolibraryd (205) LAST!
+    let drive = makeDrive(bsd: "disk6", volName: "T7", volPath: "/Volumes/T7")
+    let disk = MockDiskBackend()
+    disk.drives = [drive]
+    disk.unmountResults = [
+        DiskOperationResult(succeeded: false, failureClass: .busy, details: "busy", dissenter: nil),
+        DiskOperationResult(succeeded: true, failureClass: nil, details: "", dissenter: nil),
+    ]
+    disk.ejectResults = [DiskOperationResult(succeeded: true, failureClass: nil, details: "", dissenter: nil)]
+
+    let insp = MockProcessInspector()
+    let scanSnapshot = LsofScanResult(
+        processes: [
+            RawLsofProcess(pid: 205, command: "photolibraryd", uid: 501, handles: [writeHandle]),
+            RawLsofProcess(pid: 207, command: "cloudphotod", uid: 501, handles: [writeHandle]),
+            RawLsofProcess(pid: 206, command: "mediaanalysisd", uid: 501, handles: [writeHandle]),
+            RawLsofProcess(pid: 204, command: "Siri AI", uid: 501, handles: [writeHandle]),
+            RawLsofProcess(pid: 201, command: "WallpaperImageExtension", uid: 501, handles: [readHandle]),
+        ],
+        completeness: .completeForCurrentUser,
+        diagnostics: []
+    )
+    insp.scanHandler = { scanSnapshot }
+    insp.processInfoByPID = [
+        201: makeInfo(pid: 201, path: wallpaperPath, name: "WallpaperImageExtension"),
+        204: makeInfo(pid: 204, path: siriPath, name: "Siri AI"),
+        205: makeInfo(pid: 205, path: photoLibPath, name: "photolibraryd"),
+        206: makeInfo(pid: 206, path: mediaPath, name: "mediaanalysisd"),
+        207: makeInfo(pid: 207, path: cloudPath, name: "cloudphotod"),
+    ]
+    let ctrl = MockProcessController()
+    let engine = EjectEngine(disk: disk, inspector: insp, controller: ctrl, clock: FakeClock())
+    var opts = EjectOptions()
+    opts.stopAnalysisServices = true
+    let outcome = engine.performEject(drive, options: opts)
+    if case .ejected = outcome {
+        let pids = ctrl.terminatedPIDs
+        checkEqual("performEject signaled all 5 Photos/Apple services exactly once", pids.count, 5)
+        if pids.count == 5 {
+            check("WallpaperImageExtension stopped BEFORE photolibraryd", pids.firstIndex(of: 201)! < pids.firstIndex(of: 205)!)
+            check("Siri AI & mediaanalysisd stopped BEFORE cloudphotod",
+                  pids.firstIndex(of: 204)! < pids.firstIndex(of: 207)!
+                  && pids.firstIndex(of: 206)! < pids.firstIndex(of: 207)!)
+            check("cloudphotod stopped BEFORE photolibraryd (photolibraryd is LAST)",
+                  pids.firstIndex(of: 207)! < pids.firstIndex(of: 205)! && pids.last == 205)
+        }
+    } else {
+        check("performEject with --stop-analysis ejects Photos drive", false)
+    }
+
+    // Consumer-first ordering in GUI remediateAndEject even when actions arrive reversed!
+    let disk2 = MockDiskBackend()
+    disk2.drives = [drive]
+    disk2.unmountResults = [
+        DiskOperationResult(succeeded: false, failureClass: .busy, details: "busy", dissenter: nil),
+        DiskOperationResult(succeeded: true, failureClass: nil, details: "", dissenter: nil),
+    ]
+    disk2.ejectResults = [DiskOperationResult(succeeded: true, failureClass: nil, details: "", dissenter: nil)]
+    let ctrl2 = MockProcessController()
+    let engine2 = EjectEngine(disk: disk2, inspector: insp, controller: ctrl2, clock: FakeClock())
+    let reversedActions: [ApprovedAction] = [
+        .stopAnalysisServices(targets: [ApprovedProcessTarget(instanceID: ProcessInstanceID(pid: 205, startTimeSec: 10, startTimeUsec: 0, executablePath: photoLibPath), displayName: "photolibraryd", category: .appleAnalysisService, bundleIdentifier: nil)]),
+        .stopAnalysisServices(targets: [ApprovedProcessTarget(instanceID: ProcessInstanceID(pid: 207, startTimeSec: 10, startTimeUsec: 0, executablePath: cloudPath), displayName: "cloudphotod", category: .appleAnalysisService, bundleIdentifier: nil)]),
+        .stopAnalysisServices(targets: [ApprovedProcessTarget(instanceID: ProcessInstanceID(pid: 206, startTimeSec: 10, startTimeUsec: 0, executablePath: mediaPath), displayName: "mediaanalysisd", category: .appleAnalysisService, bundleIdentifier: nil)]),
+        .stopAnalysisServices(targets: [ApprovedProcessTarget(instanceID: ProcessInstanceID(pid: 204, startTimeSec: 10, startTimeUsec: 0, executablePath: siriPath), displayName: "Siri AI", category: .appleAnalysisService, bundleIdentifier: nil)]),
+    ]
+    let outcome2 = engine2.remediateAndEject(drive, actions: reversedActions)
+    if case .ejected = outcome2 {
+        let pids = ctrl2.terminatedPIDs
+        check("remediateAndEject reorders reversed actions to reader (201) -> consumers (204,206) -> cloudphotod (207) -> photolibraryd (205)",
+              pids.count == 5 && pids.first == 201 && pids[3] == 207 && pids[4] == 205 && Set(pids[1...2]) == [204, 206])
+    } else {
+        check("remediateAndEject ejects after consumer-first teardown", false)
+    }
+}
+
 // MARK: - Run All Unit Tests
 
 @main
@@ -1988,6 +2113,7 @@ struct UnitTestRunner {
         testPassiveWaitPeriodicProbeAndDeadlineAndPermanentError()
         testRefusesRootAndAmbiguousTargetsAndCancellation()
         testV1ReleaseEdgeCasesAndPresentationHelpers()
+        testExternalPhotosLibraryAppleServicesPolicyAndOrder()
 
         print("\nUnit tests: \(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)

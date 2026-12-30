@@ -50,7 +50,7 @@ private func printUsage() {
       --dry-run               Inspect and report what would happen without acting
       --no-auto-stop          Do not automatically stop verified Apple stateless indexers
       --quit-apps             Gracefully quit GUI apps holding the drive (preserves Save dialogs)
-      --stop-analysis         Gracefully stop Apple analysis/preview services (SIGTERM)
+      --stop-analysis         Gracefully stop Apple background & Photos services (SIGTERM; alias: --stop-apple-services)
       --stop-cli              Gracefully stop user-owned non-shell CLI processes (SIGTERM)
       --eject-nested-images   Eject mounted disk images backed by files on the drive first
       --stop-backup           Stop whichever Time Machine backup is active (global tmutil stopbackup, verified on this drive first)

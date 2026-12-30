@@ -228,6 +228,18 @@ final class EjectEngine {
             openSpotlight = true
         }
 
+        // Order Apple background services consumer-first so XPC clients exit before
+        // `cloudphotod` and `photolibraryd` (preventing launchd respawn before unmount).
+        analysis.sort { lhs, rhs in
+            let pL = ProcessPolicy.appleServiceStopPriority(executablePath: lhs.executablePath, processName: lhs.processName)
+            let pR = ProcessPolicy.appleServiceStopPriority(executablePath: rhs.executablePath, processName: rhs.processName)
+            if pL != pR { return pL < pR }
+            if lhs.displayName != rhs.displayName {
+                return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+            }
+            return lhs.pid < rhs.pid
+        }
+
         return AvailableRemediation(
             autoStopIndexers: autoStopIndexers,
             quitApps: guiApps,
@@ -444,7 +456,25 @@ final class EjectEngine {
                 }
             }
 
-            // E. Stop approved Apple analysis services
+            // D2. Stop verified read-only Apple stateless indexers/readers BEFORE stopping Apple
+            // background/Photos daemons so readers (e.g. WallpaperImageExtension, searchtoold)
+            // cannot wake `photolibraryd` back up over XPC while it shuts down.
+            if options.autoStopSafeIndexers && options.stopAnalysisServices && !remediation.stopAnalysisServices.isEmpty {
+                let approvedIDs = Set(remediation.stopAnalysisServices.compactMap(\.instanceID))
+                let preAutoProgress = runSingleAutoStopPass(
+                    drive: verifiedDrive,
+                    inspection: inspection,
+                    timeout: options.serviceStopTimeout,
+                    excludingApprovedInstanceIDs: approvedIDs,
+                    signaledInstances: &signaledInstances,
+                    stopAttempts: &stopAttempts,
+                    isCancelled: isCancelled,
+                    onProgress: onProgress
+                )
+                if preAutoProgress { didAnyCooperativeWork = true }
+            }
+
+            // E. Stop approved Apple background/analysis services (consumer-first order)
             if options.stopAnalysisServices && !remediation.stopAnalysisServices.isEmpty {
                 for h in remediation.stopAnalysisServices {
                     if isCancelled() { break }
@@ -717,9 +747,59 @@ final class EjectEngine {
         var notes: [String] = []
         var signaledInstances = Set<ProcessInstanceID>()
 
+        // Reorder approved actions so GUI apps & Finder run before Apple background services,
+        // and Apple background services are consolidated and ordered consumer-first
+        // (extensions/analysis -> cloudphotod -> photolibraryd) to prevent launchd XPC respawn.
+        var nonAnalysisActions: [ApprovedAction] = []
+        var analysisTargets: [ApprovedProcessTarget] = []
         for action in actions {
+            if case .stopAnalysisServices(let targets) = action {
+                analysisTargets.append(contentsOf: targets)
+            } else {
+                nonAnalysisActions.append(action)
+            }
+        }
+        if !analysisTargets.isEmpty {
+            analysisTargets.sort { lhs, rhs in
+                let pL = ProcessPolicy.appleServiceStopPriority(
+                    executablePath: lhs.instanceID.executablePath,
+                    processName: URL(fileURLWithPath: lhs.instanceID.executablePath).lastPathComponent
+                )
+                let pR = ProcessPolicy.appleServiceStopPriority(
+                    executablePath: rhs.instanceID.executablePath,
+                    processName: URL(fileURLWithPath: rhs.instanceID.executablePath).lastPathComponent
+                )
+                if pL != pR { return pL < pR }
+                if lhs.displayName != rhs.displayName {
+                    return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+                }
+                return lhs.instanceID.pid < rhs.instanceID.pid
+            }
+        }
+        let orderedActions = nonAnalysisActions + (analysisTargets.isEmpty ? [] : [.stopAnalysisServices(targets: analysisTargets)])
+
+        for action in orderedActions {
             if isCancelled() {
                 return .cancelled(makeReport(verifiedDrive, stopAttempts, nestedEjected, tmStopped, finderClosed, freshInspection, nil, notes))
+            }
+
+            // Before stopping Apple background/Photos daemons, gracefully stop verified read-only
+            // stateless readers so they cannot wake photolibraryd over XPC during shutdown.
+            if case .stopAnalysisServices(let targets) = action, autoStopSafeIndexers {
+                let approvedIDs = Set(targets.map(\.instanceID))
+                _ = runSingleAutoStopPass(
+                    drive: verifiedDrive,
+                    inspection: freshInspection,
+                    timeout: 5.0,
+                    excludingApprovedInstanceIDs: approvedIDs,
+                    signaledInstances: &signaledInstances,
+                    stopAttempts: &stopAttempts,
+                    isCancelled: isCancelled,
+                    onProgress: onProgress
+                )
+                if isCancelled() {
+                    return .cancelled(makeReport(verifiedDrive, stopAttempts, nestedEjected, tmStopped, finderClosed, freshInspection, nil, notes))
+                }
             }
 
             switch action {
@@ -1059,6 +1139,7 @@ final class EjectEngine {
         drive: Drive,
         inspection: DriveInspection,
         timeout: TimeInterval,
+        excludingApprovedInstanceIDs: Set<ProcessInstanceID> = [],
         signaledInstances: inout Set<ProcessInstanceID>,
         stopAttempts: inout [StopAttemptResult],
         isCancelled: () -> Bool,
@@ -1071,8 +1152,14 @@ final class EjectEngine {
         let autoStoppable = inspection.holders.filter(\.isAutoStoppable)
         guard !autoStoppable.isEmpty else { return false }
 
-        // Only auto-stop if EVERY observed holder is auto-stoppable.
-        let nonAutoHolders = inspection.holders.filter { !$0.isAutoStoppable }
+        // Only auto-stop if EVERY remaining non-approved holder is auto-stoppable.
+        let nonAutoHolders = inspection.holders.filter { holder in
+            if holder.isAutoStoppable { return false }
+            if let inst = holder.instanceID, excludingApprovedInstanceIDs.contains(inst) {
+                return false
+            }
+            return true
+        }
         guard nonAutoHolders.isEmpty else { return false }
 
         guard case .present(let liveDrive) = disk.verifyAttachment(for: drive),
